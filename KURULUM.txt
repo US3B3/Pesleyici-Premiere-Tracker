@@ -1,0 +1,20 @@
+PEŞLEYİCİ — Premiere Pro nesne takip eklentisi
+==============================================
+
+KURULUM
+  Mac:      install/Mac-Kur.command dosyasına çift tıklayın.
+            ("Açılamıyor" uyarısı çıkarsa: sağ tık > Aç > Aç)
+  Windows:  install/Windows-Kur.bat dosyasına çift tıklayın.
+
+  Betik eklentiyi kopyalar, imzasız eklentilere izin verir ve ffmpeg yoksa kurar
+  (Mac: Homebrew, Windows: winget). Sonra Premiere Pro'yu yeniden başlatın:
+  Window > Extensions > Peşleyici
+
+KULLANIM
+  1. Timeline'da klibi seçin, oynatma kafasını başlangıç karesine getirin, "Kareyi al".
+  2. Nesnenin etrafına kutu çizin (isteğe bağlı: ikinci kutu = arama alanı).
+  3. "Takip et". Sapıtırsa: kaydırıcıyla sapmadan önceki kareye gelin,
+     "Bu kareden itibaren sil", yeni kutu çizin, tekrar "Takip et".
+  4. Position / Scale / Ease seçin, "Uygula": klibe yeni bir Transform efekti eklenir.
+
+Gereksinim: Premiere Pro 2020 veya sonrası.

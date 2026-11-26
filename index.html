@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Peşleyici</title>
+<style>
+  body { margin: 0; padding: 10px; background: #232323; color: #ddd; font: 12px -apple-system, 'Segoe UI', sans-serif; }
+  button { background: #3a3a3a; color: #ddd; border: 1px solid #555; border-radius: 3px; padding: 5px 10px; cursor: pointer; }
+  button:hover:not(:disabled) { background: #4a4a4a; }
+  button:disabled { opacity: .4; cursor: default; }
+  .row { display: flex; gap: 6px; align-items: center; margin: 8px 0; flex-wrap: wrap; }
+  canvas { width: 100%; background: #111; cursor: crosshair; display: block; }
+  input[type=range] { flex: 1; min-width: 120px; }
+  input[type=number] { width: 50px; background: #1a1a1a; color: #ddd; border: 1px solid #555; }
+  #msg { color: #aaa; min-height: 2.6em; white-space: pre-wrap; }
+  [hidden] { display: none !important; }
+  .g { color: #4c4 } .y { color: #dc4 }
+</style>
+</head>
+<body>
+<div class="row"><button id="bLoad">1 · Kareyi al</button>
+  <span>Timeline'da klibi seç, oynatma kafasını başlangıç karesine getir.</span></div>
+<canvas id="cv" width="640" height="360"></canvas>
+<div class="row"><span>2 · Sürükle: önce <b class="g">nesne</b>, sonra <b class="y">arama alanı</b> (isteğe bağlı)</span>
+  <button id="bReset" disabled>Kutuları sıfırla</button></div>
+<div class="row"><button id="bTrack" disabled>3 · Takip et</button><button id="bStop" disabled>Durdur</button></div>
+<div class="row" id="scrub" hidden>
+  <input id="frame" type="range" min="0" value="0"><span id="fno"></span>
+  <button id="bCut">Bu kareden itibaren sil, buradan yeniden takip et</button></div>
+<div class="row"><label><input id="cPos" type="checkbox" checked> Position</label>
+  <label><input id="cScale" type="checkbox" checked> Scale</label>
+  <label title="Scale keyframe'lerine Ease In / Ease Out. Premiere betikle Position'a ease verilmesine izin vermiyor."><input id="cEase" type="checkbox"> Ease in/out (Scale)</label>
+  <label>Yumuşatma (kare): <input id="smooth" type="number" value="8" min="0" max="60"></label>
+  <button id="bApply" disabled>4 · Uygula</button></div>
+<div id="msg"></div>
+
+<script src="tracker.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const msg = t => $('msg').textContent = t;
+window.onerror = (m, src, line) => msg(`Hata: ${m} (satır ${line})`);
+window.onunhandledrejection = e => msg('Hata: ' + (e.reason && e.reason.message || e.reason));
+
+const req = window.cep_node ? cep_node.require : require;
+const fs = req('fs'), cp = req('child_process'), path = req('path'), { Buffer } = req('buffer');
+const cv = $('cv'), ctx = cv.getContext('2d');
+
+// Windows'ta location.pathname "/C:/..." gelir, baştaki "/" atılmalı
+const ROOT = path.dirname(decodeURIComponent(location.pathname).replace(/^\/([A-Za-z]:)/, '$1'));
+const WIN = process.platform === 'win32';
+// ffmpeg: önce eklentinin bin/ klasörü, sonra bilinen kurulum yerleri (CEP'in PATH'i bunları görmeyebilir), en son PATH
+const bin = n => [path.join(ROOT, 'bin')].concat(WIN
+  ? [path.join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WinGet', 'Links'), 'C:\\ffmpeg\\bin', path.join(process.env.ProgramFiles || '', 'ffmpeg', 'bin')]
+  : ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin'])
+  .map(d => path.join(d, WIN ? n + '.exe' : n)).find(p => fs.existsSync(p)) || n;
+const noFF = e => e.code === 'ENOENT' ? new Error('ffmpeg bulunamadı. Kurulum betiğini (install klasörü) çalıştırıp Premiere\'i yeniden başlatın.') : e;
+const host = code => new Promise(res => window.__adobe_cep__.evalScript(code, res));
+
+// host.jsx'i içerik olarak yükle: klasör adındaki "ş" ExtendScript'in dosya yolunda sorun çıkarabiliyor,
+// ayrıca panel her açıldığında en güncel sürüm yüklenir.
+host(fs.readFileSync(path.join(ROOT, 'host.jsx'), 'utf8')).then(r => {
+  if (r === 'EvalScript error.') msg('Hata: host.jsx Premiere\'e yüklenemedi.');
+});
+
+let info, med, TW, TH, img, inner, outer, trk = [], proc, from = 0; // from: takibin başlayacağı kare indeksi
+
+function run(args, n) { // ffmpeg/ffprobe çalıştır, stdout'u Buffer olarak döndür
+  return new Promise((res, rej) => {
+    const p = cp.spawn(bin(n), args), out = [], err = [];
+    p.stdout.on('data', d => out.push(d)); p.stderr.on('data', d => err.push(d));
+    p.on('error', e => rej(noFF(e)));
+    p.on('close', c => c === 0 ? res(Buffer.concat(out)) : rej(new Error(Buffer.concat(err).toString().slice(-400))));
+  });
+}
+
+// i. karenin kaynak zamanı; -0.1 kare: yuvarlama yüzünden bir sonraki kareye kaymasın
+const frameTime = i => String(Math.max(0, info.src + (i - 0.1) / med.fps));
+const total = () => Math.floor(info.dur * med.fps);
+async function grabFrame(i) {
+  const rgba = await run(['-v', 'error', '-ss', frameTime(i), '-i', info.path, '-frames:v', '1',
+    '-vf', `scale=${TW}:${TH}`, '-f', 'rawvideo', '-pix_fmt', 'rgba', '-'], 'ffmpeg');
+  return new ImageData(new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, TW * TH * 4), TW, TH);
+}
+
+function draw(boxes) {
+  if (img) ctx.putImageData(img, 0, 0);
+  ctx.lineWidth = 2;
+  boxes.forEach(([b, c]) => { if (b) { ctx.strokeStyle = c; ctx.strokeRect(b.x, b.y, b.w, b.h); } });
+}
+
+$('bLoad').onclick = async () => {
+  try {
+    const r = await host('pes_info()');
+    if (!r || r.startsWith('ERR:') || r === 'EvalScript error.') throw new Error(r ? r.replace('ERR:', '') : 'Premiere yanıt vermedi.');
+    info = JSON.parse(r);
+    msg('Medya okunuyor…');
+    const pr = JSON.parse((await run(['-v', 'error', '-select_streams', 'v:0', '-show_entries',
+      'stream=width,height,r_frame_rate:stream_side_data=rotation', '-of', 'json', info.path], 'ffprobe')).toString()).streams[0];
+    const [a, b] = pr.r_frame_rate.split('/').map(Number);
+    const rot = Math.abs(((pr.side_data_list || [])[0] || {}).rotation || 0) % 180 === 90; // telefon videoları
+    med = { w: rot ? pr.height : pr.width, h: rot ? pr.width : pr.height, fps: a / b };
+    TW = Math.min(640, med.w); TH = Math.round(med.h * TW / med.w / 2) * 2;
+    cv.width = TW; cv.height = TH;
+    img = await grabFrame(0);
+    inner = outer = null; trk = []; from = 0; $('scrub').hidden = true; draw([]);
+    $('bReset').disabled = false; $('bTrack').disabled = true; $('bApply').disabled = true;
+    msg(`${med.w}×${med.h} @ ${med.fps.toFixed(2)} fps · ${Math.floor(info.dur * med.fps)} kare takip edilecek.\nŞimdi nesnenin etrafına kutu çiz.`);
+  } catch (e) { msg('Hata: ' + e.message); }
+};
+
+// kutu çizimi (canvas koordinatına çevir)
+let start;
+const pt = e => { const r = cv.getBoundingClientRect(); return { x: (e.clientX - r.left) * TW / r.width, y: (e.clientY - r.top) * TH / r.height }; };
+const rect = (a, b) => ({ x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(a.x - b.x), h: Math.abs(a.y - b.y) });
+cv.onmousedown = e => { if (img && !proc) start = pt(e); };
+cv.onmousemove = e => { if (start) draw([[inner, '#4c4'], [outer, '#dc4'], [rect(start, pt(e)), inner ? '#dc4' : '#4c4']]); };
+window.onmouseup = e => {
+  if (!start) return;
+  const b = rect(start, pt(e)); start = null;
+  if (b.w < 6 || b.h < 6) return draw([[inner, '#4c4'], [outer, '#dc4']]);
+  if (!inner) inner = b; else outer = b;
+  draw([[inner, '#4c4'], [outer, '#dc4']]);
+  $('bTrack').disabled = false;
+};
+$('bReset').onclick = () => { inner = outer = null; draw([]); $('bTrack').disabled = true; };
+
+$('bTrack').onclick = () => {
+  if (!inner) return msg('Önce nesnenin etrafına kutu çizin.');
+  // arama payı: dış kutunun iç kutudan en uzak taşan kenarı; dış kutu yoksa nesne boyutunun yarısı
+  const margin = outer
+    ? Math.max(inner.x - outer.x, inner.y - outer.y, outer.x + outer.w - inner.x - inner.w, outer.y + outer.h - inner.y - inner.h, 4)
+    : Math.max(inner.w, inner.h) / 2;
+  const N = total(), PX = TW * TH, FS = PX * 4;
+  // devam ederken ölçek bir önceki kareden sürsün (yeni kutu farklı boyutta çizilse de zoom sıçramasın)
+  const base = from > 0 ? trk[from - 1].s : 1;
+  let buf = Buffer.alloc(0), tracker = null, lost = 0, failed = null;
+  trk.length = from;
+  proc = cp.spawn(bin('ffmpeg'), ['-v', 'error', '-ss', frameTime(from), '-i', info.path, '-frames:v', String(N - from),
+    '-vf', `scale=${TW}:${TH}`, '-f', 'rawvideo', '-pix_fmt', 'rgba', '-']);
+  const err = [];
+  proc.stderr.on('data', d => err.push(d));
+  proc.on('error', e => { failed = noFF(e); });
+  $('bTrack').disabled = $('bApply').disabled = $('bLoad').disabled = $('bReset').disabled = true; $('bStop').disabled = false;
+  $('scrub').hidden = true;
+  msg(`Takip başlıyor… (${from + 1}. kareden)`);
+
+  let chunks = [], have = 0;
+  proc.stdout.on('data', d => {
+    // parçaları biriktir, tam kare olunca bir kez birleştir (pause/setTimeout CEP'te kareyi ~1 sn'ye çıkarıyordu)
+    chunks.push(d); have += d.length;
+    if (have < FS || failed) return;
+    try {
+      buf = Buffer.concat(chunks, have);
+      let rgba = null, p = null;
+      while (buf.length >= FS) {
+        rgba = new Uint8ClampedArray(buf.buffer, buf.byteOffset, FS);
+        const g = new Uint8Array(PX);
+        for (let i = 0, j = 0; i < PX; i++, j += 4) g[i] = (rgba[j] * 77 + rgba[j + 1] * 150 + rgba[j + 2] * 29) >> 8;
+        const f = { data: g, w: TW, h: TH };
+        let r;
+        if (!tracker) { tracker = Pes.createTracker(f, inner, margin); r = { cx: inner.x + inner.w / 2, cy: inner.y + inner.h / 2, s: 1, score: 1 }; }
+        else { r = tracker.update(f); if (r.score < 0.5) lost++; }
+        // s: ilk kutuya göre toplam ölçek (keyframe için), w/h: o karedeki kutu (önizleme için)
+        p = { cx: r.cx, cy: r.cy, s: base * r.s, w: inner.w * r.s, h: inner.h * r.s, score: r.score };
+        trk.push(p);
+        buf = buf.subarray(FS);
+      }
+      chunks = [buf]; have = buf.length;
+      if (rgba) preview(rgba, p, N, margin * p.w / inner.w, lost);
+    } catch (e) { failed = e; proc.kill(); }
+  });
+  proc.on('close', (code, sig) => {
+    proc = null;
+    $('bStop').disabled = true; $('bLoad').disabled = $('bReset').disabled = $('bTrack').disabled = false;
+    if (failed) return msg('Hata: ' + failed.message);
+    if (trk.length <= from) return msg('Hata: ffmpeg kare vermedi. ' + Buffer.concat(err).toString().slice(-300));
+    $('bApply').disabled = false;
+    $('scrub').hidden = false; $('frame').max = trk.length - 1; $('frame').value = trk.length - 1; showFrame(trk.length - 1);
+    const early = trk.length < N && code !== null ? `\n(ffmpeg erken bitti: kod ${code}${sig ? ' / ' + sig : ''} ${Buffer.concat(err).toString().slice(-200)})` : '';
+    msg(`Takip: ${trk.length} / ${N} kare.` + early + (lost ? `  ·  ${lost} karede zayıf eşleşme (kırmızı).` : '') +
+      '\nSapıttıysa: kaydırıcıyla sapmadan önceki kareye gel → "Bu kareden itibaren sil" → yeni kutu çiz → Takip et.' +
+      '\nİyiyse 4 · Uygula: klibe yeni bir Transform efekti eklenir, Motion\'a dokunulmaz.');
+  });
+};
+
+// takip durumu: o anki kare + takip kutusu + arama alanı + sayaç
+function preview(rgba, p, N, margin, lost) {
+  ctx.putImageData(new ImageData(Uint8ClampedArray.from(rgba), TW, TH), 0, 0);
+  const w = p.w, h = p.h, ok = p.score >= 0.5, m = margin;
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = 'rgba(220,200,60,.6)'; ctx.strokeRect(p.cx - w / 2 - m, p.cy - h / 2 - m, w + 2 * m, h + 2 * m);
+  ctx.strokeStyle = ok ? '#4c4' : '#e44'; ctx.strokeRect(p.cx - w / 2, p.cy - h / 2, w, h);
+  const t = `Kare ${trk.length} / ${N}  ·  eşleşme ${p.score.toFixed(2)}  ·  ölçek ${(p.s * 100).toFixed(0)}%`;
+  ctx.font = 'bold 14px -apple-system, \'Segoe UI\', sans-serif';
+  ctx.fillStyle = 'rgba(0,0,0,.6)'; ctx.fillRect(0, 0, ctx.measureText(t).width + 16, 24);
+  ctx.fillStyle = ok ? '#fff' : '#f66'; ctx.fillText(t, 8, 17);
+  ctx.fillStyle = '#4c4'; ctx.fillRect(0, TH - 4, TW * trk.length / N, 4); // ilerleme çubuğu
+  msg(`Takip ediliyor: kare ${trk.length} / ${N}` + (lost ? ` · zayıf eşleşme: ${lost}` : ''));
+}
+$('bStop').onclick = () => proc && proc.kill();
+
+// kare kaydırıcısı: takip edilmiş kareleri kutusuyla göster
+let want = -1, shown = -1; // want: istenen kare, shown: ekranda yüklü olan kare
+function showFrame(i) {
+  if (!trk[i]) return;
+  want = i; shown = -1;
+  $('fno').textContent = `Kare ${i + 1} / ${trk.length}`;
+  clearTimeout(showFrame.t);
+  showFrame.t = setTimeout(async () => {
+    const im = await grabFrame(i);
+    if (want !== i) return; // bu arada başka kareye geçildi
+    img = im; shown = i; ctx.putImageData(im, 0, 0);
+    const p = trk[i];
+    if (!p) return;
+    ctx.lineWidth = 2; ctx.strokeStyle = p.score >= 0.5 ? '#4c4' : '#e44';
+    ctx.strokeRect(p.cx - p.w / 2, p.cy - p.h / 2, p.w, p.h);
+    ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(p.cx, p.cy, 3, 0, 7); ctx.fill();
+  }, 60);
+}
+$('frame').oninput = () => showFrame(+$('frame').value);
+$('bCut').onclick = () => {
+  const i = +$('frame').value;
+  if (shown !== i) return msg('Kare henüz yüklenmedi, bir saniye bekleyip tekrar deneyin.');
+  from = i; trk.length = i; inner = outer = null;
+  $('scrub').hidden = true; $('bTrack').disabled = true; $('bApply').disabled = !trk.length;
+  draw([]);
+  msg(`${i + 1}. kare ve sonrası silindi. Bu karede nesneye yeni kutu çiz, sonra 3 · Takip et.`);
+};
+
+$('bApply').onclick = async () => {
+  const doPos = $('cPos').checked, doScale = $('cScale').checked, ease = $('cEase').checked;
+  if (!doPos && !doScale) return msg('Position veya Scale\'den en az birini işaretleyin.');
+  const keys = Pes.buildKeys(trk, {
+    k: med.w / TW, clipW: med.w, clipH: med.h, seqW: info.seqW, seqH: info.seqH,
+    mx: info.mx, my: info.my, ax: info.ax, ay: info.ay, sm: info.scale, t0: info.src, fps: med.fps,
+    radius: Math.max(0, parseInt($('smooth').value) || 0), fixScale: !doScale
+  });
+  msg(`${keys.length} keyframe yazılıyor…`);
+  const lit = '[' + keys.map(k => '[' + k.map(v => +v.toFixed(6)).join(',') + ']').join(',') + ']';
+  const r = await host(`pes_apply(${JSON.stringify(info.nodeId)}, ${lit}, ${doPos}, ${doScale}, ${ease})`);
+  msg(r && r.startsWith('OK:') ? `Tamam: yeni Transform efekti eklendi, ${r.slice(3)} kare için ${[doPos && 'Position', doScale && 'Scale'].filter(Boolean).join(' + ')} yazıldı${ease && doScale ? ' (Scale: ease in/out)' : ''}.` +
+    (info.motionKeyed ? '\nUyarı: klibin Motion\'ında keyframe var; ortalama oynatma kafasındaki Motion değerine göre yapıldı. Kayma görürsen Motion keyframe\'lerini kaldır.' : '') : 'Hata: ' + String(r).replace('ERR:', ''));
+};
+</script>
+</body>
+</html>
